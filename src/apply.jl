@@ -2,10 +2,10 @@
 # 1-based index `i` decomposes into 0-based local digits `d_k` via
 #     i - 1 = sum(d_k * stride_k),   stride_k = prod(dims[k+1:end])
 
-_stride_and_dim(site, bi) = begin
+_stride_and_dim(site, bi, S::Type=Int) = begin
     idx = findfirst(p -> isequal(first(p), site), bi)
     isnothing(idx) && throw(ArgumentError("Site $site not found in basis"))
-    stride = prod(last, bi[idx+1:end]; init=1)
+    stride = prod(S ∘ last, bi[idx+1:end]; init=one(S))
     stride, last(bi[idx])
 end
 

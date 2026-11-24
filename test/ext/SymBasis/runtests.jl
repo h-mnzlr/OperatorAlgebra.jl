@@ -91,7 +91,7 @@ const RAISEM = [0 0; 1 0]
     transbasis(N, k) = begin
         dofo = dof_object(Spin(1 // 2))
         sg = sym(Translational(k, circshift(collect(1:N), -1)), dofo)
-        basis(dofo, N, sg; is_sorted=true)
+        basis(dofo, N, sg)
     end
 
     # model Hamiltonians
@@ -174,9 +174,10 @@ const RAISEM = [0 0; 1 0]
         N = 4
         ba = transbasis(N, 0)
         nonherm = Op(ComplexF64.(RAISEM), 1) * Op(ComplexF64.(RAISEM), 2)
-        @test_throws ArgumentError sparse(nonherm, ba)
+        bi = [i => 2 for i in 1:N]
+        @test_throws ArgumentError sparse(nonherm, ba, bi)
         # ...and the guard must be suppressible.
-        @test sparse(nonherm, ba; check_hermitian=false) isa SparseMatrixCSC
+        @test sparse(nonherm, ba, bi; check_hermitian=false) isa SparseMatrixCSC
     end
 
     @testset "matrix has the full basis dimension even with empty rows/columns" begin
@@ -185,7 +186,7 @@ const RAISEM = [0 0; 1 0]
         for N in (3, 4)
             ba = transbasis(N, 0)
             n = length(ba.states)
-            M = sparse(0.0 * Op(fZ, 1), ba; check_hermitian=false)
+            M = sparse(0.0 * Op(fZ, 1), ba, [i => 2 for i in 1:N]; check_hermitian=false)
             @test size(M) == (n, n)
             @test iszero(Matrix(M))
         end
@@ -379,6 +380,85 @@ const RAISEM = [0 0; 1 0]
         end
     end
 
+    @testset "compile_apply agrees with the reduced matrix" begin
+        for N in (3, 4), (name, H) in (("Heisenberg", heisenberg(N)), ("Ising", ising(N))), k in 0:(N-1)
+            ba = transbasis(N, k)
+            isempty(ba.states) && continue
+            nt = iseven(k) ? 1 : 2
+            M = reduced(H, ba)
+            v = ComplexF64[cis(0.3i) * (1 + i) for i in 1:length(ba.states)]
+
+            @test compile_apply(H, ba; threads=nt)(v) ≈ M * v atol = 1e-9
+            w = similar(v)
+            @test compile_apply!(H, ba; threads=nt)(w, v) === w
+            @test w ≈ M * v atol = 1e-9
+        end
+    end
+
+    @testset "compiled kernels are functions and keep their checks" begin
+        ba = transbasis(4, 0)
+        H = ising(4)
+        n = length(ba.states)
+        v = ones(ComplexF64, n)
+        c = compile_apply(H, ba; threads=1)
+        c! = compile_apply!(H, ba; threads=2)
+
+        @test c isa Function
+        @test c! isa Function
+        @test OperatorAlgebra.kernel_code(c) isa Expr
+        @test OperatorAlgebra.kernel_code(c!) isa Expr
+        @test eltype(c(ones(n))) == ComplexF64
+        @test_throws DimensionMismatch c(ones(ComplexF64, n + 1))
+        @test_throws DimensionMismatch c!(ones(ComplexF64, n + 1), v)
+        @test_throws ArgumentError c!(v, v)
+        @test_throws ArgumentError compile_apply(H, ba; threads=0)
+        @test_throws ArgumentError compile_apply!(H, ba; max_combos=0)
+
+        spin1 = Op(zeros(3, 3), 1) + Op(zeros(3, 3), 2) + Op(zeros(3, 3), 3) + Op(zeros(3, 3), 4)
+        @test_throws DimensionMismatch compile_apply(spin1, ba)
+    end
+
+    @testset "compile_apply with fermionic operators" begin
+        N = 4
+        dofo = dof_object(SpinlessFermion())
+        cdag(k) = fermion(Op(RAISEF, k))
+        c(k) = fermion(Op(LOWERF, k))
+        H = sum(cdag(k) * c(k + 1) + cdag(k + 1) * c(k) for k in 1:N-1) +
+            cdag(1) * c(N) + cdag(N) * c(1)
+        for n_particles in 0:N
+            ba = basis(dofo, N, sym(TotalSpinlessFermionicNumber(n_particles, N), dofo))
+            isempty(ba.states) && continue
+            Hred = Matrix(sparse(H, ba))
+            v = ComplexF64[cis(0.3i) * (1 + i) for i in 1:length(ba.states)]
+            for nt in (1, 2)
+                @test compile_apply(H, ba; threads=nt)(v) ≈ Hred * v atol = 1e-9
+            end
+        end
+    end
+
+    @testset "operators on part of the system" begin
+        N = 4
+        cdag(k) = fermion(Op(RAISEF, k))
+        c(k) = fermion(Op(LOWERF, k))
+        H = cdag(1) * c(3) + cdag(3) * c(1)
+        bi = [fermion(k) => 2 for k in 1:N]
+
+        dofo = dof_object(SpinlessFermion())
+        ba = basis(dofo, N, sym(TotalSpinlessFermionicNumber(2, N), dofo))
+        idx = [Int(s.value) + 1 for s in ba.states]
+        M = (fullmat_fermion_op(RAISEF, 1, N) * fullmat_fermion_op(LOWERF, 3, N) +
+             fullmat_fermion_op(RAISEF, 3, N) * fullmat_fermion_op(LOWERF, 1, N))[idx, idx]
+        v = ComplexF64[cis(0.3i) * (1 + i) for i in 1:length(ba.states)]
+
+        @test Matrix(sparse(H, ba, bi)) ≈ M atol = 1e-9
+        @test OperatorAlgebra.apply!(H, copy(v), ba, bi) ≈ M * v atol = 1e-9
+        @test compile_apply(H, ba, bi)(v) ≈ M * v atol = 1e-9
+        @test compile_apply!(H, ba, bi; threads=2)(similar(v), v) ≈ M * v atol = 1e-9
+
+        @test_logs (:warn, r"whole system") sparse(H, ba)
+        @test_throws ArgumentError sparse(H, ba, bi[1:2])
+    end
+
     # regressions
     # Both of these were real defects, found by these tests and since fixed. They only ever
     # show up when a symmetry phase is *not* a Gaussian integer: at N = 4 every translational
@@ -448,3 +528,5 @@ const RAISEM = [0 0; 1 0]
         end
     end
 end
+
+include("test_compiled_apply.jl")

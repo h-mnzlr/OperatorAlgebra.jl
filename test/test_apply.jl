@@ -299,7 +299,7 @@ end
 
         c! = compile_apply!(H, bi; threads=1)
         @test OperatorAlgebra.kernel_code(c!) isa Expr
-        @test eval(OperatorAlgebra.kernel_code(c!))(similar(v), v) ≈ expected
+        @test Base.invokelatest(eval(OperatorAlgebra.kernel_code(c!)), similar(v), v) ≈ expected
 
         compile_and_apply(op, v; threads) = compile_apply(op, bi; threads)(v)
         compile_and_apply!(w, op, v; threads) = compile_apply!(op, bi; threads)(w, v)
@@ -352,9 +352,10 @@ end
             @test iszero(compile_apply(cancelling, bi; threads=nt)(v))
         end
 
-        writes(op) = count("+=", string(OperatorAlgebra.kernel_code(compile_apply!(op, bi; threads=1))))
-        @test writes(Op(PAULI_X, 1) * Op(PAULI_X, 2)) == 4
-        @test writes(flipflop) == 2
+        contributions(op) = count("acc +=", string(OperatorAlgebra.kernel_code(compile_apply!(op, bi; threads=1))))
+        @test contributions(Op(PAULI_X, 1) * Op(PAULI_X, 2)) == 1
+        @test contributions(flipflop) == 1
+        @test contributions(cancelling) == 0
     end
 
     @testset "annihilated states and same-site diagonal factors" begin
@@ -381,8 +382,8 @@ end
         for nt in (1, 2)
             c = compile_apply(H, bi; threads=nt)
             c! = compile_apply!(H, bi; threads=nt)
-            @test eval(OperatorAlgebra.kernel_code(c))(v) ≈ expected
-            @test eval(OperatorAlgebra.kernel_code(c!))(similar(v), v) ≈ expected
+            @test Base.invokelatest(eval(OperatorAlgebra.kernel_code(c)), v) ≈ expected
+            @test Base.invokelatest(eval(OperatorAlgebra.kernel_code(c!)), similar(v), v) ≈ expected
             @test (@inferred c(v)) isa Vector{ComplexF64}
             @test (@inferred c!(similar(v), v)) isa Vector{ComplexF64}
         end

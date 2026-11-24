@@ -10,8 +10,8 @@ _walk_column(op::Op, d, st, k) =
     end
 
 _walk(op::Op, st, k) = begin
-    stride, dim = _stride_and_dim(op.site, st.bi)
-    pos = findfirst(p -> isequal(first(p), op.site), st.bi)
+    stride, dim = _stride_and_dim(op.site, st.bi, st.stride_type)
+    pos = st.position(op.site)
     size(op.mat) == (dim, dim) || throw(DimensionMismatch(
         "Operator matrix at site $(op.site) is $(size(op.mat, 1))×$(size(op.mat, 2)), but the basis assigns dimension $dim."))
 
@@ -72,16 +72,19 @@ _leaf(st) = begin
     (sites=sites, coef=coef, lookups=lookups)
 end
 
-# leaves grouped by the sites they fix, as `[(pos, stride, dim), ...] => leaves`
-_leaf_groups(op::AbstractOp, bi, max_combos) = begin
-    groups = Pair{Vector{NTuple{3,Int}},Vector{Any}}[]
-    index = Dict{Vector{NTuple{3,Int}},Int}()
-    st = (bi=bi, max_combos=max_combos, coef=true, diags=(), combos=1,
+# leaves grouped by the sites they fix, as `[(pos, stride, dim), ...] => leaves`; strides are
+# of type `stride_type`
+_leaf_groups(op::AbstractOp, bi, max_combos; stride_type::Type=Int,
+    position=site -> findfirst(p -> isequal(first(p), site), bi)) = begin
+    Key = Vector{Tuple{Int,stride_type,Int}}
+    groups = Pair{Key,Vector{Any}}[]
+    index = Dict{Key,Int}()
+    st = (bi=bi, max_combos=max_combos, position=position, stride_type=stride_type, coef=true, diags=(), combos=1,
         fixed=Base.ImmutableDict{Any,Any}(), digits=Base.ImmutableDict{Any,Int}())
     _walk(op, st, st -> begin
         leaf = _leaf(st)
         iszero(leaf.coef) && return
-        key = NTuple{3,Int}[(s.pos, s.stride, s.dim) for s in leaf.sites]
+        key = eltype(Key)[(s.pos, s.stride, s.dim) for s in leaf.sites]
         g = get!(index, key) do
             push!(groups, key => Any[])
             length(groups)
@@ -94,9 +97,6 @@ end
 # names in the generated code
 
 _stride(pos) = Symbol(:stride, pos)
-
-_loadname(key, digits) =
-    isempty(digits) ? :x : Symbol(:x, join(digits, any(dim > 10 for (_, _, dim) in key) ? "_" : ""))
 
 _lookupname(lookup) = Symbol(lookup.vals == (1, -1) ? :sign : :diag, lookup.pos)
 
@@ -111,101 +111,12 @@ end
 
 _sum(summands) = length(summands) == 1 ? only(summands) : Expr(:call, :+, summands...)
 
-_for(var, range, statements) = Expr(:for, Expr(:(=), var, range), Expr(:block, statements...))
-_let(bindings, statements) = Expr(:let, Expr(:block, bindings...), Expr(:block, statements...))
-
-_macro(name, arg) = Expr(:macrocall, name, nothing, arg)
-_inbounds(arg) = _macro(Symbol("@inbounds"), arg)
-_sync(arg) = _macro(Symbol("@sync"), arg)
-_spawn(arg) = _macro(Expr(:., :Threads, QuoteNode(Symbol("@spawn"))), arg)
-
-# base + digit * stride + ..., the 1-based index of the state with `digits` on the sites of `key`
-_index(key, digits) = begin
-    terms = [_times(d, _stride(pos)) for ((pos, _, _), d) in zip(key, digits) if d != 0]
-    isempty(terms) ? :base : Expr(:call, :+, :base, terms...)
-end
-
-_lookup(lookup) = begin
-    dim = length(lookup.vals)
-    digit = lookup.stride == 1 ? :(mod(base0, $dim)) : :(mod(div(base0, $(_stride(lookup.pos))), $dim))
-    :($(lookup.vals)[$digit+1])
-end
-
-_stride_definitions(strides) = [:($(_stride(pos)) = $stride) for (pos, stride) in sort!(collect(strides))]
-
-# loops `base` over every 1-based index whose digits at the sites of `key` are zero
-_loop_nest(key, N, statements) = begin
-    levels = Any[(Symbol(:b, j), _times(dim, _stride(pos)), stride * dim,
-                  j == 1 ? :(length(v)) : _stride(key[j-1][1]), j == 1 ? N : key[j-1][2])
-              for (j, (pos, stride, dim)) in enumerate(key)]
-    push!(levels, isempty(key) ? (:base, 1, 1, :(length(v)), N) : (:base, 1, 1, _stride(key[end][1]), key[end][2]))
-    live = Any[level for level in levels if level[5] > level[3]]
-    isempty(live) && return _let([:(base = 1)], statements)
-    live[end] = (:base, live[end][2:end]...)
-    for i in length(live):-1:1
-        var, step, _, len, _ = live[i]
-        start = i == 1 ? 1 : first(live[i-1])
-        stop = i == 1 ? len : :($start + $len - 1)
-        statements = [_for(var, step == 1 ? :($start:$stop) : :($start:$step:$stop), statements)]
-    end
-    only(statements)
-end
-
-# w[to] += coef * v[from] for every leaf of the group; returns the statements and the
-# strides they name
-_group_statements(key, leaves) = begin
-    names = Pair{Any,Symbol}[]
-    name(lookup) = begin
-        i = findfirst(p -> first(p) == lookup, names)
-        isnothing(i) || return last(names[i])
-        taken = count(p -> first(p).pos == lookup.pos, names)
-        push!(names, lookup => (taken == 0 ? _lookupname(lookup) : Symbol(_lookupname(lookup), :_, taken + 1)))
-        last(names[end])
-    end
-    coefs = Dict{Tuple{Vector{Int},Vector{Int}},Any}()
-    summands = Dict{Vector{Int},Vector{Any}}()
-    froms = Set{Vector{Int}}()
-    for leaf in leaves
-        from, to = [s.from for s in leaf.sites], [s.to for s in leaf.sites]
-        if isempty(leaf.lookups)
-            coefs[(to, from)] = get(coefs, (to, from), false) + leaf.coef
-        else
-            push!(get!(summands, to, []), _product(leaf.coef, [map(name, leaf.lookups)..., _loadname(key, from)]))
-            push!(froms, from)
-        end
-    end
-    for (to, from) in sort!(collect(keys(coefs)))
-        iszero(coefs[(to, from)]) && continue
-        push!(get!(summands, to, []), _product(coefs[(to, from)], [_loadname(key, from)]))
-        push!(froms, from)
-    end
-
-    statements = Any[
-        (isempty(names) ? () : (:(base0 = (base - 1) % UInt),))...,
-        (:($sym = $(_lookup(lookup))) for (lookup, sym) in sort!(names; by=p -> first(p).pos))...,
-        (:($(_loadname(key, from)) = v[$(_index(key, from))]) for from in sort!(collect(froms)))...,
-        (:(w[$(_index(key, to))] += $(_sum(summands[to]))) for to in sort!(collect(keys(summands))))...,
-    ]
-    strides = Dict{Int,Int}(pos => stride for (pos, stride, _) in key)
-    for (lookup, _) in names
-        lookup.stride == 1 || (strides[lookup.pos] = lookup.stride)
-    end
-    statements, strides
-end
-
-_groups(op::AbstractOp, bi, max_combos) =
-    [(key, statements, strides) for (key, (statements, strides)) in
-     (key => _group_statements(key, leaves) for (key, leaves) in _leaf_groups(op, bi, max_combos))
-     if !isempty(statements)]
-
-_serial_statements(op::AbstractOp, bi, max_combos) = begin
-    N = basisdim(bi)
-    groups = _groups(op, bi, max_combos)
-    strides = merge(Dict{Int,Int}(), (strides for (_, _, strides) in groups)...)
-    nests = [_loop_nest(key, N, statements) for (key, statements, _) in groups]
-    zeroing = :(fill!(w, zero(eltype(w))))
-    isempty(nests) && return Any[zeroing]
-    Any[_stride_definitions(strides)..., zeroing, _inbounds(length(nests) == 1 ? only(nests) : Expr(:block, nests...))]
+# quoted code without the line numbers of this file
+_striplines(x) = x
+_striplines(ex::Expr) = begin
+    args = Any[_striplines(a) for a in ex.args if !(a isa LineNumberNode) || ex.head == :macrocall]
+    ex.head == :macrocall && (args[2] = nothing)
+    Expr(ex.head, args...)
 end
 
 _digit(pos) = Symbol(:digit, pos)
@@ -225,10 +136,17 @@ _shifted(index, shift) =
     shift == 0 ? index : shift isa Expr && shift.head == :call && shift.args[1] == :- && length(shift.args) == 2 ?
                  :($index - $(shift.args[2])) : :($index + $shift)
 
-# w[i] = sum_j op[i, j] * v[j]: every operator contributes a coefficient and a partner index,
-# both read from tables indexed by the digits of `i` on its sites
-_table_loop(op::AbstractOp, bi, max_combos, Tm) = begin
-    sites = Dict{Int,Tuple{Int,Int}}()
+# coef * v[i + shift]
+_vector_term(coef, shift) = begin
+    value = :(v[$(_shifted(:i, shift))])
+    coef isa Expr ? :($coef * $value) : _product(coef, [value])
+end
+
+# acc += op[i, j] * v[j] for every operator: coefficient and partner shift are read from tables
+# indexed by the digits of the 0-based state `index0` on the operator's sites; `term(coef, shift)`
+# is the code of one contribution
+_table_statements(op::AbstractOp, bi, max_combos; index0=:i0, term=_vector_term, stride_type::Type=Int, kwargs...) = begin
+    sites = Dict{Int,Tuple{stride_type,Int}}()
     tables = Any[]
     names = Pair{Any,Symbol}[]
     name(lookup) = begin
@@ -240,7 +158,7 @@ _table_loop(op::AbstractOp, bi, max_combos, Tm) = begin
         last(names[end])
     end
     contributions = Any[]
-    for (key, leaves) in _leaf_groups(op, bi, max_combos)
+    for (key, leaves) in _leaf_groups(op, bi, max_combos; stride_type, kwargs...)
         for (pos, stride, dim) in key
             sites[pos] = (stride, dim)
         end
@@ -269,53 +187,36 @@ _table_loop(op::AbstractOp, bi, max_combos, Tm) = begin
                 suffix = ntables == 0 ? "" : string('a' + ntables)
                 ntables += 1
                 coefs = [k <= length(entries) ? convert(T, last(entries[k])) : zero(T) for entries in rows]
-                shifts = [k <= length(entries) ? _shift(key, first(entries[k]), todigits(r - 1)) : 0 for (r, entries) in enumerate(rows)]
-                index = if _allequal(shifts)
-                    _shifted(:i, first(shifts))
-                else
+                shifts = Any[k <= length(entries) ? _shift(key, first(entries[k]), todigits(r - 1)) : 0 for (r, entries) in enumerate(rows)]
+                replace!(shifts, 0 => zero(stride_type))
+                shift = first(shifts)
+                if !_allequal(shifts)
                     shiftname = Symbol(:shift, label, suffix)
                     push!(tables, :($shiftname = $(Expr(:tuple, shifts...))))
-                    :(i + $shiftname[$row+1])
+                    shift = :($shiftname[$row+1])
                 end
-                if _allequal(coefs)
-                    push!(summands, _product(first(coefs), [:(v[$index])]))
-                else
+                coef = first(coefs)
+                if !_allequal(coefs)
                     coefname = Symbol(:coef, label, suffix)
                     push!(tables, :($coefname = $(Tuple(coefs))))
-                    push!(summands, :($coefname[$row+1] * v[$index]))
+                    coef = :($coefname[$row+1])
                 end
+                push!(summands, term(coef, shift))
             end
             isempty(summands) || push!(contributions, :(acc += $(_product(true, Any[map(name, lookups)..., _sum(summands)]))))
         end
     end
 
     positions = sort!(collect(keys(sites)))
-    digits = [:($(_digit(pos)) = $(sites[pos][1] == 1 ? :(mod(i0, $(sites[pos][2]))) :
-                                   :(mod(div(i0, $(_stride(pos))), $(sites[pos][2])))))
+    digits = [:($(_digit(pos)) = $(sites[pos][1] == 1 ? :(mod($index0, $(sites[pos][2]))) :
+                                   :(mod(div($index0, $(_stride(pos))), $(sites[pos][2])))))
               for pos in positions]
     factors = [:($sym = $(lookup.vals)[$(_digit(lookup.pos))+1]) for (lookup, sym) in sort!(names; by=p -> first(p).pos)]
     bindings = Any[(:($(_stride(pos)) = $(sites[pos][1])) for pos in positions)..., tables...]
-    statements = Any[:(acc = zero(promote_type(eltype(w), eltype(v), $Tm))), :(i0 = (i - 1) % UInt),
-        digits..., factors..., contributions..., :(w[i] = acc)]
-    bindings, statements
+    bindings, Any[digits..., factors..., contributions...]
 end
 
 _allequal(xs) = all(==(first(xs)), xs)
-
-_threaded_statements(op::AbstractOp, bi, max_combos, Tm, threads) = begin
-    bindings, statements = _table_loop(op, bi, max_combos, Tm)
-    loop = _inbounds(_for(:i, :(lo:hi), statements))
-    task = isempty(bindings) ? loop : _let(bindings, [loop])
-    Any[_sync(_for(:((lo, hi)), Tuple(_chunks(basisdim(bi), threads)), [_spawn(task)]))]
-end
-
-_function(args, statements) = Expr(:function, Expr(:tuple, args...), Expr(:block, statements...))
-
-_inplace_kernel_expr(statements) =
-    _function([:(w::AbstractVector), :(v::AbstractVector)], Any[statements..., :w])
-
-_allocating_kernel_expr(statements, Tm) =
-    _function([:(v::AbstractVector)], Any[:(w = similar(v, promote_type($Tm, eltype(v)))), statements..., :w])
 
 _nterms(::Op) = 1
 _nterms(os::OpSum) = sum(_nterms, os.ops; init=0)
@@ -327,20 +228,101 @@ _chunks(N, nchunks) = begin
     [(bounds[k] + 1, bounds[k+1]) for k in 1:nchunks]
 end
 
-# public interface
-#
-# `compile_apply` returns a `CompiledApply` or `ThreadedCompiledApply`, `compile_apply!` a
-# `CompiledApplyInPlace` or `ThreadedCompiledApplyInPlace`.
-
-_compile_kernel(op::AbstractOp, bi, threads::Integer, max_combos::Integer; inplace::Bool) = begin
-    threads >= 1 || throw(ArgumentError("threads must be at least 1, got $threads."))
-    max_combos >= 1 || throw(ArgumentError("max_combos must be at least 1, got $max_combos."))
+_compile_kernel(op::AbstractOp, bi, max_combos::Integer) = begin
     # tagged sites are resolved into explicit string factors first
     plain = _jw_expand(op, bi)
+    bindings, contributions = _table_statements(plain, bi, max_combos)
     Tm = _result_eltype(op, bi)
-    statements = threads == 1 ? _serial_statements(plain, bi, max_combos) :
-                 _threaded_statements(plain, bi, max_combos, Tm, threads)
-    code = inplace ? _inplace_kernel_expr(statements) : _allocating_kernel_expr(statements, Tm)
+
+    kernel = quote
+        function (v::AbstractVector)
+            w = similar(v, promote_type($Tm, eltype(v)))
+            $(bindings...)
+            @inbounds for i in 1:$(basisdim(bi))
+                acc = zero(promote_type(eltype(w), eltype(v), $Tm))
+                i0 = (i - 1) % UInt
+                $(contributions...)
+                w[i] = acc
+            end
+            w
+        end
+    end
+    code = only(_striplines(kernel).args)
+    Core.eval(@__MODULE__, code), code, _nterms(plain)
+end
+
+_compile_kernel!(op::AbstractOp, bi, max_combos::Integer) = begin
+    # tagged sites are resolved into explicit string factors first
+    plain = _jw_expand(op, bi)
+    bindings, contributions = _table_statements(plain, bi, max_combos)
+    Tm = _result_eltype(op, bi)
+
+    kernel = quote
+        function (w::AbstractVector, v::AbstractVector)
+            $(bindings...)
+            @inbounds for i in 1:$(basisdim(bi))
+                acc = zero(promote_type(eltype(w), eltype(v), $Tm))
+                i0 = (i - 1) % UInt
+                $(contributions...)
+                w[i] = acc
+            end
+            w
+        end
+    end
+    code = only(_striplines(kernel).args)
+    Core.eval(@__MODULE__, code), code, _nterms(plain)
+end
+
+_compile_kernel_threads(op::AbstractOp, bi, threads::Integer, max_combos::Integer) = begin
+    # tagged sites are resolved into explicit string factors first
+    plain = _jw_expand(op, bi)
+    bindings, contributions = _table_statements(plain, bi, max_combos)
+    chunks = Tuple(_chunks(basisdim(bi), threads))
+    Tm = _result_eltype(op, bi)
+
+    kernel = quote
+        function (v::AbstractVector)
+            w = similar(v, promote_type($Tm, eltype(v)))
+            @sync for (lo, hi) in $chunks
+                Threads.@spawn let $(bindings...)
+                    @inbounds for i in lo:hi
+                        acc = zero(promote_type(eltype(w), eltype(v), $Tm))
+                        i0 = (i - 1) % UInt
+                        $(contributions...)
+                        w[i] = acc
+                    end
+                end
+            end
+            w
+        end
+    end
+    code = only(_striplines(kernel).args)
+    Core.eval(@__MODULE__, code), code, _nterms(plain)
+end
+
+_compile_kernel_threads!(op::AbstractOp, bi, threads::Integer, max_combos::Integer) = begin
+    # tagged sites are resolved into explicit string factors first
+    plain = _jw_expand(op, bi)
+    bindings, contributions = _table_statements(plain, bi, max_combos)
+    chunks = Tuple(_chunks(basisdim(bi), threads))
+    Tm = _result_eltype(op, bi)
+
+    kernel = quote
+        function (w::AbstractVector, v::AbstractVector)
+            @sync for (lo, hi) in $chunks
+                Threads.@spawn let $(bindings...)
+                    @inbounds for i in lo:hi
+                        acc = zero(promote_type(eltype(w), eltype(v), $Tm))
+                        i0 = (i - 1) % UInt
+                        $(contributions...)
+                        w[i] = acc
+                    end
+                end
+            end
+            w
+        end
+    end
+    code = only(_striplines(kernel).args)
     Core.eval(@__MODULE__, code), code, _nterms(plain)
 end
 
@@ -380,7 +362,12 @@ end
 const _CompiledAllocating{F,Tm} = Union{CompiledApply{F,Tm},ThreadedCompiledApply{F,Tm}}
 const _CompiledInPlace = Union{CompiledApplyInPlace,ThreadedCompiledApplyInPlace}
 
-kernel_code(c::Union{_CompiledAllocating,_CompiledInPlace}) = c.code
+# what `kernel_code` shows in place of a value held by the kernel; extensions add methods for
+# the values their kernels hold
+_summarize(x) = x
+_summarize(ex::Expr) = Expr(ex.head, map(_summarize, ex.args)...)
+
+kernel_code(c::Union{_CompiledAllocating,_CompiledInPlace}) = _summarize(c.code)
 
 _threads(::Union{CompiledApply,CompiledApplyInPlace}) = 1
 _threads(c::Union{ThreadedCompiledApply,ThreadedCompiledApplyInPlace}) = c.threads
@@ -424,7 +411,10 @@ c(v) ≈ apply(H, v, bi)  # true
 See also: [`compile_apply!`](@ref), [`apply`](@ref), [`apply!`](@ref), [`basis_info`](@ref)
 """
 compile_apply(op::AbstractOp, bi::AbstractVector{<:Pair}=basis_info(op); threads::Integer=1, max_combos::Integer=65536) = begin
-    kernel, code, nterms = _compile_kernel(op, bi, threads, max_combos; inplace=false)
+    threads >= 1 || throw(ArgumentError("threads must be at least 1, got $threads."))
+    max_combos >= 1 || throw(ArgumentError("max_combos must be at least 1, got $max_combos."))
+    kernel, code, nterms = threads == 1 ? _compile_kernel(op, bi, max_combos) :
+                           _compile_kernel_threads(op, bi, threads, max_combos)
     F, Tm, dim = typeof(kernel), _result_eltype(op, bi), basisdim(bi)
     threads == 1 ? CompiledApply{F,Tm}(kernel, code, nterms, dim) :
     ThreadedCompiledApply{F,Tm}(kernel, code, nterms, dim, threads)
@@ -452,7 +442,10 @@ c!(w, v) ≈ apply(H, v, bi)  # true, and w === the returned value
 See also: [`compile_apply`](@ref), [`apply`](@ref), [`apply!`](@ref), [`basis_info`](@ref)
 """
 compile_apply!(op::AbstractOp, bi::AbstractVector{<:Pair}=basis_info(op); threads::Integer=1, max_combos::Integer=65536) = begin
-    kernel, code, nterms = _compile_kernel(op, bi, threads, max_combos; inplace=true)
+    threads >= 1 || throw(ArgumentError("threads must be at least 1, got $threads."))
+    max_combos >= 1 || throw(ArgumentError("max_combos must be at least 1, got $max_combos."))
+    kernel, code, nterms = threads == 1 ? _compile_kernel!(op, bi, max_combos) :
+                           _compile_kernel_threads!(op, bi, threads, max_combos)
     F, dim = typeof(kernel), basisdim(bi)
     threads == 1 ? CompiledApplyInPlace{F}(kernel, code, nterms, dim) :
     ThreadedCompiledApplyInPlace{F}(kernel, code, nterms, dim, threads)
