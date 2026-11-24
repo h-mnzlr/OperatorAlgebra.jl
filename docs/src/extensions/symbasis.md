@@ -18,9 +18,20 @@ and often the only block you actually care about.
 ## API
 
 ```julia
-sparse(H::AbstractOp, ba::SymBasis.Bases.Basis; check_hermitian = true, tol = nothing)
-OperatorAlgebra.apply!(H::AbstractOp, v::AbstractVector, ba::SymBasis.Bases.Basis)
+sparse(H::AbstractOp, ba::SymBasis.Bases.Basis[, bi]; check_hermitian = true, tol = nothing)
+OperatorAlgebra.apply!(H::AbstractOp, v::AbstractVector, ba::SymBasis.Bases.Basis[, bi])
+compile_apply(H::AbstractOp, ba::SymBasis.Bases.Basis[, bi]; threads = 1, max_combos = 65536)
+compile_apply!(H::AbstractOp, ba::SymBasis.Bases.Basis[, bi]; threads = 1, max_combos = 65536)
 ```
+
+`bi` is the `site => dim` description of the whole system, entry `k` being digit `k` of a
+basis state. It defaults to `basis_info(H)`, so an operator acting on only part of the
+system needs it passed explicitly; a warning is emitted otherwise.
+
+!!! warning "The operator must commute with the symmetry group"
+    Every method on this page assumes that `H` commutes with the symmetry group of `ba`;
+    none of them checks it. For an operator that breaks the symmetry the result is not the
+    projection of `H` onto the sector, and the methods need not agree with each other.
 
 ### `sparse(H, ba)`
 
@@ -43,6 +54,17 @@ the state is the one being mutated.
 ```julia
 w = copy(v)
 OperatorAlgebra.apply!(H, w, ba)   # w now holds H * v
+```
+
+### `compile_apply(H, ba)` and `compile_apply!(H, ba)`
+
+Generate a kernel specialized to `H` and the sector `ba`, with the same call signatures and
+keywords as the core [`compile_apply`](@ref) and [`compile_apply!`](@ref): `c(v)` allocates
+the result and `c!(w, v)` writes it into `w`.
+
+```julia
+c = compile_apply(H, ba)
+c(v) ≈ sparse(H, ba) * v             # true
 ```
 
 ### Site ordering
@@ -72,7 +94,7 @@ N = 8
 function transbasis(N, k)
     dofo = dof_object(Spin(1 // 2))
     sg = sym(Translational(k, circshift(collect(1:N), -1)), dofo)
-    basis(dofo, N, sg; is_sorted = true)
+    basis(dofo, N, sg)
 end
 
 # A periodic Heisenberg chain
