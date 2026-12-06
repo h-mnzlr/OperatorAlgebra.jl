@@ -32,11 +32,14 @@ basis_info(oc::Union{OpChain,OpSum}) =  begin
 
     KeyT = mapreduce(p -> typeof(first(p)), promote_type, flattened)
     ValT = mapreduce(p -> typeof(last(p)), promote_type, flattened)
-    _is_sortable(KeyT) && sort!(result, by=first)
+    result = try
+        sort(result, by=first)
+    catch
+        result
+    end
 
     Pair{KeyT,ValT}[p for p in result]
 end
-_is_sortable(T) = hasmethod(isless, Tuple{T,T})
 
 """
     sites(op::AbstractOp)

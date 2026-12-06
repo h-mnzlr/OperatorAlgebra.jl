@@ -250,6 +250,16 @@ end
             @test Set(result) == Set([(1, 2), (2, 3)])
             # Tuples are not sortable in the same way, order preserved from unique
         end
+
+        @testset "OpChain with Tuple sites of mixed component types" begin
+            op1 = Op([1 0; 0 1], (:k, :a, 0))
+            op2 = Op([0 1; 1 0], (:k, 1, 0))
+            chain = OpChain(op1, op2, op1)
+
+            @test sites(chain) == [(:k, :a, 0), (:k, 1, 0)]
+            @test basis_info(op2 + op1) == [(:k, 1, 0) => 2, (:k, :a, 0) => 2]
+            @test sites(OpChain(Op([1 0; 0 1], (2, 1)), Op([0 1; 1 0], (1, 2)))) == [(1, 2), (2, 1)]
+        end
     end
     
     @testset "OpSum sites extraction" begin
