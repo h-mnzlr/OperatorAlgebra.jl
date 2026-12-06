@@ -479,7 +479,7 @@ end
 _exchange_factors(A::Op, B::Op) = begin
     λ = exchange_phase(B.site)
     isone(λ) && return Tuple{Op,Op}[(B, A)]
-    Ae, Ao = _parity_split(A.mat)
+    Ae, Ao = _parity_split(A.site, A.mat)
     invλ = λ == -1 ? λ : inv(λ)
     p = site_parity(B.site, size(B.mat, 1))
     Bnew = [B.mat[i, j] * _phasepow(λ, invλ, p[i] - p[j]) for i in axes(B.mat, 1), j in axes(B.mat, 2)]

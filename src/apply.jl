@@ -76,7 +76,7 @@ _jw_expand_op(o::Op, bi) = begin
     idx = findfirst(p -> isequal(first(p), o.site), bi)
     isnothing(idx) && throw(ArgumentError("Site $(o.site) not found in basis"))
 
-    even, odd = _parity_split(o.mat)
+    even, odd = _parity_split(o.site, o.mat)
     iszero(odd) && return Op(even, o.site)
 
     # strings: exchange_string on every site before `o.site`, plain identity after it

@@ -70,7 +70,7 @@ function atsite(::_AccumulationStyle, T, op::Op, bi::AbstractVector{<:Pair})
     _noncommuting_basis(bi) ||
         return kron(I.(dims[1:idx_kron-1])..., T(op.mat), I.(dims[idx_kron+1:end])...)
 
-    even, odd = _parity_split(op.mat)
+    even, odd = _parity_split(op.site, op.mat)
 
     even_term() = kron(I.(dims[1:idx_kron-1])..., T(even), I.(dims[idx_kron+1:end])...)
     odd_term() = kron(

@@ -101,4 +101,22 @@ using SparseArrays
         # single-site basis short-circuit
         @test atsite(Matrix, fermion(Op(LOWER, 1)), [fermion(1) => 2]) == LOWER
     end
+
+    @testset "untagged sites behind a fermionic site carry no string" begin
+        bi_m = [fermion(1) => 2, 2 => 2]
+        x2 = Op(PAULI_X, 2)
+        c1 = fermion(Op(LOWER, 1))
+
+        @test atsite(Matrix, x2, bi_m) == kron(id2, PAULI_X)
+        @test all(get(apply(x2, i, bi_m), j, 0) == kron(id2, PAULI_X)[j, i] for i in 1:4, j in 1:4)
+        @test atsite(Matrix, x2 * c1, bi_m) == atsite(Matrix, c1 * x2, bi_m)
+        @test atsite(Matrix, normal_order(x2 * c1, bi_m), bi_m) == kron(LOWER, PAULI_X)
+    end
+
+    @testset "parity-preserving off-diagonal entries carry no string" begin
+        bi_4 = [fermion(1) => 2, fermion(2) => 4]
+        even_offdiag = [0 0 1 0; 0 0 0 0; 0 0 0 0; 0 0 0 0]
+
+        @test atsite(Matrix, fermion(Op(even_offdiag, 2)), bi_4) == kron(id2, even_offdiag)
+    end
 end

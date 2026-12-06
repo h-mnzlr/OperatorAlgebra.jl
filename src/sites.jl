@@ -252,8 +252,9 @@ _exchange_string(::Commuting, s, dim::Int) = I(dim)
 _exchange_string(::Fermionic, s, dim::Int) =
     diagm([exchange_phase(s)^q for q in site_parity(s, dim)])
 
-_parity_split(mat) = begin
-    even = [i == j ? mat[i, j] : zero(eltype(mat)) for i in axes(mat, 1), j in axes(mat, 2)]
+_parity_split(site, mat) = begin
+    p = site_parity(site, size(mat, 1))
+    even = [p[i] == p[j] ? mat[i, j] : zero(eltype(mat)) for i in axes(mat, 1), j in axes(mat, 2)]
     even, mat - even
 end
 
