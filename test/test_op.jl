@@ -254,8 +254,20 @@ end
         @test result isa OpSum
         @test length(result.ops) == 2
         @test all(term -> term isa OpChain, result.ops)
-        @test all(term -> length(term.ops) == 4, result.ops)
+        @test all(term -> length(term.ops) == 2, result.ops)
         @test sites(result) == [1, 2]
+    end
+
+    @testset "Op-Op commutator of odd fermionic operators on different sites" begin
+        bi = [fermion(1) => 2, fermion(2) => 2]
+        c1 = fermion(Op(LOWER, 1))
+        c2d = fermion(Op(RAISE, 2))
+        A, B = Matrix(Array(c1, bi)), Matrix(Array(c2d, bi))
+
+        result = Matrix(Array(commutator(c1, c2d), bi))
+
+        @test result ≈ A * B - B * A
+        @test norm(result) ≈ 2
     end
 
     @testset "Commutator is antisymmetric" begin
