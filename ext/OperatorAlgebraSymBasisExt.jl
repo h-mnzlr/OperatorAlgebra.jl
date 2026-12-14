@@ -9,6 +9,13 @@ using SymBasis.Bases
 using LinearAlgebra
 using SparseArrays
 
+# compatibility fix for earlier SymBasis versions that did not export `basis_states`
+@static if isdefined(SymBasis.Bases, :basis_states)
+    const _states = SymBasis.Bases.basis_states
+else
+    _states(ba) = ba.states
+end
+
 # entry k of `bi` is digit k of a basis state
 _todigitsites(H, bi) = begin
     pos = OperatorAlgebra._positiondict(bi)
@@ -25,7 +32,7 @@ _check_basis(H, bi, ba) = begin
         "Operator and basis description have local dimensions $dims, but the basis states have base $(_base(ba))."))
 
     # site count of the symmetry group, else the digits in use
-    ndigits_ba = isnothing(ba.sg) ? ndigits(maximum(s -> s.value, ba.states; init=0); base=_base(ba)) : ba.sg.N
+    ndigits_ba = isnothing(ba.sg) ? ndigits(maximum(s -> s.value, _states(ba); init=0); base=_base(ba)) : ba.sg.N
     matches = isnothing(ba.sg) ? length(bi) >= ndigits_ba : length(bi) == ndigits_ba
     matches || @warn "The basis description has $(length(bi)) sites, but the basis states have $ndigits_ba digits. " *
                      "Entry k of the description is read as digit k of a state, so an operator on part of the " *
@@ -88,7 +95,7 @@ OperatorAlgebra.apply!(H::AbstractOp, v::AbstractVector, ba::SymBasis.Bases.Basi
 
     for (n, val) in enumerate(v)
         iszero(val) && continue
-        s = ba.states[n]
+        s = _states(ba)[n]
         applied_s = _apply_op(flat, Dict(s => val))
         for (s2, v2) in applied_s
             repr_s, repr_f = representative(s2, ba)
@@ -115,7 +122,7 @@ function _symmetry_reduced_H_sparse(H, ba, bi; check_hermitian=true, tol=nothing
     J_vec = Int64[]
     V_vec = ComplexF64[]
 
-    for (n, state1) in enumerate(ba.states)
+    for (n, state1) in enumerate(_states(ba))
         applied_s = _apply_op(flat, Dict(state1 => one(Tel)))
 
         repr_states = empty(applied_s)
@@ -138,7 +145,7 @@ function _symmetry_reduced_H_sparse(H, ba, bi; check_hermitian=true, tol=nothing
     end
 
     # the size is given explicitly, so empty rows/columns keep the full basis dimension
-    dim = length(ba.states)
+    dim = length(_states(ba))
     H = sparse(I_vec, J_vec, V_vec, dim, dim)
     if check_hermitian
         anti = norm((H - H')/2)
@@ -159,39 +166,41 @@ end
 const OA = OperatorAlgebra
 
 # code of one contribution: the term's partner state is looked up as in `apply!`
-_basis_term(::Type{BaseInt{T,Ti,B}}) where {T,Ti,B} = (coef, shift) -> begin
+_basis_term(::Type{TB}) where {TB<:BaseInt} = (coef, shift) -> begin
     shift == 0 && return OA._vector_term(coef, 0)
     weight = :(conj(factor) * sqrt(ba.norms[n] / ba.norms[m]) * v[n])
     lookup = Expr(:block,
-        :((partner, factor) = representative(BaseInt($T($(OA._shifted(:state, shift))); base=$B, Ti=$Ti), ba)),
+        :((partner, factor) = representative($TB($(OA._shifted(:state, shift))), ba)),
         :(n = state_index(ba, partner)),
         :(isnothing(n) ? zero(acc) : $(coef isa Expr ? :(c * $weight) : OA._product(coef, [weight]))))
     coef isa Expr ? Expr(:block, :(c = $coef), :(iszero(c) ? zero(acc) : $lookup)) : lookup
 end
 
-_base(::SymBasis.Bases.Basis{BaseInt{T,Ti,B}}) where {T,Ti,B} = B
-_valuetype(::SymBasis.Bases.Basis{BaseInt{T,Ti,B}}) where {T,Ti,B} = T
+# the base is the last type parameter of a state
+_base(ba::SymBasis.Bases.Basis) = last(eltype(_states(ba)).parameters)
+_valuetype(ba::SymBasis.Bases.Basis) = fieldtype(eltype(_states(ba)), :value)
 
 _compile_kernel(H::AbstractOp, ba::SymBasis.Bases.Basis, bi, max_combos::Integer) = begin
     Hd, bi = _todigitsites(H, bi)
     plain = OA._jw_expand(Hd, bi)
-    Tfactor = isempty(ba.states) ? Bool : typeof(last(representative(first(ba.states), ba)))
+    Tfactor = isempty(_states(ba)) ? Bool : typeof(last(representative(first(_states(ba)), ba)))
     Tm = promote_type(OA._result_eltype(Hd, bi), Tfactor, typeof(sqrt(one(eltype(ba.norms)))))
 
     # digit 1 of a state is its least significant one
     bindings, contributions = OA._table_statements(plain, reverse(bi), max_combos;
-        index0=:state, term=_basis_term(eltype(ba.states)), position=OA.rawsite,
+        index0=:state, term=_basis_term(eltype(_states(ba))), position=OA.rawsite,
         stride_type=promote_type(_valuetype(ba), Int))
     contributions = _replace_index(contributions)
 
     kernel = quote
         function (v::AbstractVector)
             ba = $ba
+            states = _states(ba)
             w = similar(v, promote_type($Tm, eltype(v)))
             $(bindings...)
-            @inbounds for m in 1:$(length(ba.states))
+            @inbounds for m in 1:$(length(_states(ba)))
                 acc = zero(promote_type(eltype(w), eltype(v), $Tm))
-                state = ba.states[m].value
+                state = states[m].value
                 $(contributions...)
                 w[m] = acc
             end
@@ -205,22 +214,23 @@ end
 _compile_kernel!(H::AbstractOp, ba::SymBasis.Bases.Basis, bi, max_combos::Integer) = begin
     Hd, bi = _todigitsites(H, bi)
     plain = OA._jw_expand(Hd, bi)
-    Tfactor = isempty(ba.states) ? Bool : typeof(last(representative(first(ba.states), ba)))
+    Tfactor = isempty(_states(ba)) ? Bool : typeof(last(representative(first(_states(ba)), ba)))
     Tm = promote_type(OA._result_eltype(Hd, bi), Tfactor, typeof(sqrt(one(eltype(ba.norms)))))
 
     # digit 1 of a state is its least significant one
     bindings, contributions = OA._table_statements(plain, reverse(bi), max_combos;
-        index0=:state, term=_basis_term(eltype(ba.states)), position=OA.rawsite,
+        index0=:state, term=_basis_term(eltype(_states(ba))), position=OA.rawsite,
         stride_type=promote_type(_valuetype(ba), Int))
     contributions = _replace_index(contributions)
 
     kernel = quote
         function (w::AbstractVector, v::AbstractVector)
             ba = $ba
+            states = _states(ba)
             $(bindings...)
-            @inbounds for m in 1:$(length(ba.states))
+            @inbounds for m in 1:$(length(_states(ba)))
                 acc = zero(promote_type(eltype(w), eltype(v), $Tm))
-                state = ba.states[m].value
+                state = states[m].value
                 $(contributions...)
                 w[m] = acc
             end
@@ -234,25 +244,26 @@ end
 _compile_kernel_threads(H::AbstractOp, ba::SymBasis.Bases.Basis, bi, threads::Integer, max_combos::Integer) = begin
     Hd, bi = _todigitsites(H, bi)
     plain = OA._jw_expand(Hd, bi)
-    Tfactor = isempty(ba.states) ? Bool : typeof(last(representative(first(ba.states), ba)))
+    Tfactor = isempty(_states(ba)) ? Bool : typeof(last(representative(first(_states(ba)), ba)))
     Tm = promote_type(OA._result_eltype(Hd, bi), Tfactor, typeof(sqrt(one(eltype(ba.norms)))))
 
     # digit 1 of a state is its least significant one
     bindings, contributions = OA._table_statements(plain, reverse(bi), max_combos;
-        index0=:state, term=_basis_term(eltype(ba.states)), position=OA.rawsite,
+        index0=:state, term=_basis_term(eltype(_states(ba))), position=OA.rawsite,
         stride_type=promote_type(_valuetype(ba), Int))
     contributions = _replace_index(contributions)
-    chunks = Tuple(OA._chunks(length(ba.states), threads))
+    chunks = Tuple(OA._chunks(length(_states(ba)), threads))
 
     kernel = quote
         function (v::AbstractVector)
             ba = $ba
+            states = _states(ba)
             w = similar(v, promote_type($Tm, eltype(v)))
             @sync for (lo, hi) in $chunks
                 Threads.@spawn let $(bindings...)
                     @inbounds for m in lo:hi
                         acc = zero(promote_type(eltype(w), eltype(v), $Tm))
-                        state = ba.states[m].value
+                        state = states[m].value
                         $(contributions...)
                         w[m] = acc
                     end
@@ -268,24 +279,25 @@ end
 _compile_kernel_threads!(H::AbstractOp, ba::SymBasis.Bases.Basis, bi, threads::Integer, max_combos::Integer) = begin
     Hd, bi = _todigitsites(H, bi)
     plain = OA._jw_expand(Hd, bi)
-    Tfactor = isempty(ba.states) ? Bool : typeof(last(representative(first(ba.states), ba)))
+    Tfactor = isempty(_states(ba)) ? Bool : typeof(last(representative(first(_states(ba)), ba)))
     Tm = promote_type(OA._result_eltype(Hd, bi), Tfactor, typeof(sqrt(one(eltype(ba.norms)))))
 
     # digit 1 of a state is its least significant one
     bindings, contributions = OA._table_statements(plain, reverse(bi), max_combos;
-        index0=:state, term=_basis_term(eltype(ba.states)), position=OA.rawsite,
+        index0=:state, term=_basis_term(eltype(_states(ba))), position=OA.rawsite,
         stride_type=promote_type(_valuetype(ba), Int))
     contributions = _replace_index(contributions)
-    chunks = Tuple(OA._chunks(length(ba.states), threads))
+    chunks = Tuple(OA._chunks(length(_states(ba)), threads))
 
     kernel = quote
         function (w::AbstractVector, v::AbstractVector)
             ba = $ba
+            states = _states(ba)
             @sync for (lo, hi) in $chunks
                 Threads.@spawn let $(bindings...)
                     @inbounds for m in lo:hi
                         acc = zero(promote_type(eltype(w), eltype(v), $Tm))
-                        state = ba.states[m].value
+                        state = states[m].value
                         $(contributions...)
                         w[m] = acc
                     end
@@ -312,7 +324,7 @@ OperatorAlgebra.compile_apply(H::AbstractOp, ba::SymBasis.Bases.Basis, bi::Abstr
 
     kernel, code, nterms, Tm = threads == 1 ? _compile_kernel(H, ba, bi, max_combos) :
                                _compile_kernel_threads(H, ba, bi, threads, max_combos)
-    F, dim = typeof(kernel), length(ba.states)
+    F, dim = typeof(kernel), length(_states(ba))
     threads == 1 ? OA.CompiledApply{F,Tm}(kernel, code, nterms, dim) :
     OA.ThreadedCompiledApply{F,Tm}(kernel, code, nterms, dim, threads)
 end
@@ -324,7 +336,7 @@ OperatorAlgebra.compile_apply!(H::AbstractOp, ba::SymBasis.Bases.Basis, bi::Abst
 
     kernel, code, nterms, _ = threads == 1 ? _compile_kernel!(H, ba, bi, max_combos) :
                               _compile_kernel_threads!(H, ba, bi, threads, max_combos)
-    F, dim = typeof(kernel), length(ba.states)
+    F, dim = typeof(kernel), length(_states(ba))
     threads == 1 ? OA.CompiledApplyInPlace{F}(kernel, code, nterms, dim) :
     OA.ThreadedCompiledApplyInPlace{F}(kernel, code, nterms, dim, threads)
 end
